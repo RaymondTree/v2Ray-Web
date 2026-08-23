@@ -1,14 +1,4 @@
 // v2Ray-on-Browser - 主线程
-const PRESETS = [
-  {
-    name: "SG:443 WS=/ SNI=example.com",
-    address: "203.0.113.1",
-    port: 443,
-    uuid: "00000000-0000-0000-0000-000000000000",
-    wsPath: "/",
-    sni: "example.com"
-  },
-];
 
 // 解析 vless://uuid@host:port?params 链接，返回 VlessConfig 或 null
 function parseVless(link){
@@ -40,9 +30,6 @@ function parseVless(link){
 const LS_KEY = "v2ray-custom-nodes";
 
 const els = {
-  modeRadios: [...document.querySelectorAll('input[name="nodeMode"]')],
-  presetWrap: document.getElementById('presetWrap'),
-  presetSelect: document.getElementById('presetSelect'),
   address: document.getElementById('inpAddress'),
   port: document.getElementById('inpPort'),
   uuid: document.getElementById('inpUuid'),
@@ -109,16 +96,10 @@ function setStatus(s, err){
   els.badge.className='badge '+s;
   els.btnConnect.disabled = s==='connecting'||s==='connected';
   els.btnDisconnect.disabled = s!=='connected'&&s!=='connecting';
-  // disable form when connected/preset
-  const isPreset = getMode()==='preset';
-  const disabled = s==='connected'||s==='connecting'||isPreset;
-  // in preset mode always readonly; in connected also readonly
-  [els.address, els.port, els.uuid, els.wsPath, els.sni].forEach(i=> i.disabled = isPreset || s==='connected' || s==='connecting');
-  els.presetSelect.disabled = s==='connected'||s==='connecting';
+  [els.address, els.port, els.uuid, els.wsPath, els.sni].forEach(i=> i.disabled = s==='connected' || s==='connecting');
   if(err) pushLog('error', err);
 }
 
-function getMode(){ return document.querySelector('input[name="nodeMode"]:checked').value; }
 function getFormConfig(){
   return {
     address: els.address.value.trim(),
@@ -146,7 +127,6 @@ function validate(cfg){
 }
 
 function saveCustom(){
-  if(getMode()!=='custom') return;
   localStorage.setItem(LS_KEY, JSON.stringify(getFormConfig()));
 }
 function loadCustom(){
@@ -156,39 +136,12 @@ function loadCustom(){
   }catch{}
 }
 
-function initPresetSelect(){
-  els.presetSelect.innerHTML='';
-  PRESETS.forEach((p,i)=>{
-    const o=document.createElement('option');
-    o.value=i; o.textContent=`${p.name} - ${p.address}:${p.port}`;
-    els.presetSelect.appendChild(o);
-  });
-  els.presetSelect.addEventListener('change', ()=>{
-    const p=PRESETS[parseInt(els.presetSelect.value,10)];
-    if(p) setFormConfig(p);
-  });
-  if(PRESETS[0]) setFormConfig(PRESETS[0]);
-}
-
-function updateModeUI(){
-  const mode=getMode();
-  if(mode==='preset'){
-    els.presetWrap.classList.remove('hidden');
-    const p=PRESETS[parseInt(els.presetSelect.value,10)]||PRESETS[0];
-    if(p) setFormConfig(p);
-  } else {
-    els.presetWrap.classList.add('hidden');
-    loadCustom();
-  }
-  setStatus(state);
-}
-
 // Worker bridge
 function initWorker(){
   worker = new Worker('worker.js');
   worker.onmessage = (e)=>{
     const m=e.data;
-    if(m.type==='WASM_READY'){ els.wasmStatus.textContent='WASM: 就绪（单线程）'; pushLog('info','WASM 加载成功'); }
+    if(m.type==='WASM_READY'){ els.wasmStatus.textContent='WASM: 就绪'; pushLog('info','WASM 加载成功'); }
     if(m.type==='WASM_ERROR'){ els.wasmStatus.textContent='WASM: 加载失败 - '+m.error; pushLog('error','WASM 错误: '+m.error); }
     if(m.type==='STATUS'){ setStatus(m.state, m.error); if(m.state==='connected') pushLog('info','隧道已建立'); if(m.state==='failed') pushLog('error','连接失败: '+(m.error||'')); }
     if(m.type==='LOG'){ pushLog(m.level, m.msg); }
@@ -217,11 +170,10 @@ function handleProxyResponse(m){
   const url=pendingFetches.get(m.id);
   pendingFetches.delete(m.id);
   if(m.error){ pushLog('error',`请求失败 ${url}: ${m.error}`); els.browserStatus.textContent='加载失败'; return; }
-  // update stats from worker already via STATS, but also count here
   if(m.body) bytesDown+=m.body.byteLength;
   els.browserStatus.textContent=`${m.status} · ${url}`;
   let blob;
-  const ct=(m.headers['content-type']||'').toLowerCase();
+  const ct=((m.headers&&m.headers['content-type'])||'').toLowerCase();
   if(ct.includes('text/html')){
     let text=new TextDecoder().decode(m.body);
     try{
@@ -272,13 +224,11 @@ function navigate(url, pushHistory=true){
 }
 
 // Events
-els.modeRadios.forEach(r=> r.addEventListener('change', updateModeUI));
-els.presetSelect.addEventListener('change', ()=>{ if(getMode()==='preset') { const p=PRESETS[parseInt(els.presetSelect.value,10)]; if(p) setFormConfig(p); }});
 ['input','change'].forEach(ev=>{
   [els.address, els.port, els.uuid, els.wsPath, els.sni].forEach(el=> el.addEventListener(ev, saveCustom));
 });
 function normalizeConfig(cfg){
-  // 若 address 栏误粘贴整条 vless 链接，自动解析
+  // 若地址栏误粘贴整条 vless 链接，自动解析
   if(cfg.address && cfg.address.toLowerCase().startsWith('vless://')){
     const p=parseVless(cfg.address);
     if(p){ pushLog('info','检测到 vless 链接，已自动解析为地址/端口/UUID/WS路径/SNI'); return p; }
@@ -286,9 +236,9 @@ function normalizeConfig(cfg){
   return cfg;
 }
 els.btnConnect.addEventListener('click', ()=>{
-  let cfg = getMode()==='preset' ? PRESETS[parseInt(els.presetSelect.value,10)] : getFormConfig();
+  let cfg = getFormConfig();
   cfg = normalizeConfig(cfg);
-  if(getMode()!=='preset' && cfg.address!==getFormConfig().address) setFormConfig(cfg);
+  if(cfg.address!==getFormConfig().address) setFormConfig(cfg);
   const err=validate(cfg);
   if(err){ pushLog('error', err); setStatus('failed', err); return; }
   setStatus('connecting');
@@ -302,6 +252,7 @@ els.btnDisconnect.addEventListener('click', ()=>{
 });
 els.btnClearStorage.addEventListener('click', ()=>{
   localStorage.removeItem(LS_KEY);
+  setFormConfig({});
   pushLog('info','已清除本地保存');
 });
 els.btnGo.addEventListener('click', ()=> navigate(els.inpUrl.value));
@@ -321,9 +272,7 @@ els.btnExportLog.addEventListener('click', ()=>{
 });
 
 // init
-initPresetSelect();
 loadCustom();
-updateModeUI();
 initWorker();
 setStatus('idle');
-pushLog('info','页面已就绪。请选择节点并连接后使用代理浏览。');
+pushLog('info','页面已就绪。请填写节点并连接后使用代理浏览。');

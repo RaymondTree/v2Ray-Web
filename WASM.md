@@ -1,6 +1,6 @@
 # WASM.md — 编译真实 xray WASM（单线程，<25 MiB）
 
-> 目标：把 `xray.wasm` 从 42B 占位替换为可真实走 `VLESS+WS+TLS` 的单线程产物，替换后 `npm run serve:https` 即真正经 `203.0.113.1:443` 隧道拉取任意网站，不再走 `corsproxy`。
+> 目标：把 `xray.wasm` 从 42B 占位替换为可真实走 `VLESS+WS+TLS` 的单线程产物，替换后 `npm run serve:https` 即真正经所配置节点隧道拉取任意网站，不再走 `corsproxy`。
 
 ---
 
@@ -117,7 +117,7 @@ ls -lh xray.wasm  # 确认 <25 MiB
 # 本地验证
 npm run serve:https
 # 浏览器开 https://127.0.0.1:12345
-# 连接 203.0.113.1:443 成功后，访问 https://www.baidu.com / https://www.google.com
+# 连接你的节点成功后，访问 https://www.baidu.com / https://www.google.com
 # 日志应显示“响应 200”而非“(合成)”，且不再出现 corsproxy.io
 ```
 

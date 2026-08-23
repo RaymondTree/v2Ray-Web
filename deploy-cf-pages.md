@@ -54,7 +54,7 @@ python3 -m http.server 12345  # 仅 http，需自行加反向代理；推荐 ser
 4. 测试前进/后退/刷新、断开重连、刷新后 `localStorage` 回显。
 5. DevTools → Network → `xray.wasm` → Response Headers 含 `Content-Type: application/wasm`（本地脚本已模拟，线上由 `_headers` 保证）。
 
-> 预设节点当前为占位 `preset*.example.com`，连接会提示 “演示节点不可连通”；属预期，替换真实节点后即可连通。
+> 节点信息由用户在界面中自行填写，自动保存至 localStorage，代码中不含任何真实节点。
 
 ---
 
@@ -109,7 +109,7 @@ ls -lh ../v2Ray-on-Browser/xray.wasm  # 需 <25 MiB
 
 将新 `xray.wasm` 覆盖仓库根文件，`worker.js` 中 `connectTunnel` 已预留 `wasmInstance.exports._xray_run` 调用点，按 xray-js 实际 API 补全即可，无需改动其他模块。
 
-同时将 `app.js` 顶部 `PRESETS` 替换为真实节点清单（同本地提供的数据），提交后重新部署 Pages 即可生效。
+节点信息由用户在界面填写并保存于浏览器本地，无需修改代码。
 
 ---
 
@@ -119,7 +119,7 @@ ls -lh ../v2Ray-on-Browser/xray.wasm  # 需 <25 MiB
 |---|---|---|
 | `xray.wasm` 404 或 MIME 为 `application/octet-stream` | `_headers` 未生效或路径错误 | 确认文件位于根目录且无后缀，Pages 重新部署 |
 | `SharedArrayBuffer is not defined` | 误用了多线程 WASM | 重新以单线程构建，检查不含 `pthread` |
-| 预设节点连接失败 | 占位节点不可连通 | 替换为真实节点；或切换自定义模式 |
+| 连接失败 | 节点参数有误或节点不可用 | 核对地址/端口/UUID/WS 路径/SNI |
 | iframe 无法显示目标站点 | 目标站 `X-Frame-Options: DENY` 或跨域 | 日志会显示状态码；尝试其他站点如 `https://example.com` |
 | 本地证书警告 | 自签名未信任 | 忽略警告或导入 `cert.pem` |
 
