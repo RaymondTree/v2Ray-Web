@@ -169,8 +169,11 @@ self.addEventListener('fetch', (event) => {
       if (sameOrigin) {
         const rawU = url.searchParams.get('u');
         if (rawU) {
-          // 标准代理路径：/__sw-proxy?u=<绝对URL>
-          targetUrl = decodeURIComponent(rawU);
+          // 标准代理路径：/__sw-proxy?u=<encodeURIComponent(绝对URL)>
+          // searchParams.get 已解码一次，切勿再 decodeURIComponent ——
+          // 那会把目标 URL 内层的合法百分号编码（如百度 gimg 的
+          // src=https%3A%2F%2Fbkimg...）二次解码成 ://，导致源站 400。
+          targetUrl = rawU;
         } else {
           // 兜底：页面内相对路径请求（JS 动态创建的 script/img/fetch、表单提交等）
           // 从 Referer 里恢复真实 base，把路径解析成绝对 URL
