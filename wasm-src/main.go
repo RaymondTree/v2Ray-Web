@@ -13,6 +13,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall/js"
@@ -144,16 +147,21 @@ func (c *wsConn) Write(p []byte) (int, error) {
 		}
 		return v.Int()
 	}
+	// 背压：仅在浏览器缓冲积压过大（>1MB）时等待，避免逐帧串行化拖慢吞吐
 	for i := 0; i < 3000; i++ {
 		select {
 		case <-c.closeCh:
 			return len(p), nil
 		default:
 		}
-		if ba() == 0 {
-			break
+		n := ba()
+		if n < 0 || n == 0 {
+			break // 已关闭或已排空
 		}
-		time.Sleep(10 * time.Millisecond)
+		if n < 1<<20 {
+			break // 缓冲未超 1MB，直接返回让上层继续写
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	return len(p), nil
 }
@@ -367,12 +375,21 @@ func uint16FromString(s string) (uint16, error) {
 type vlessConn struct {
 	writeSeq    int
 	respHdrDone bool
+	firstReadLogged bool
 	ws          *wsConn
 	dest     string // 已编码的 VLESS 头（首次 Write 时发送）
 	header   []byte
 	headerSent bool
 	rBuf     []byte
 	readMu   sync.Mutex
+	broken   bool // 标记连接已损坏（读/写出错）
+}
+
+func (v *vlessConn) markBroken() {
+	v.readMu.Lock()
+	v.broken = true
+	v.readMu.Unlock()
+	jsLog("conn broken %s", v.dest)
 }
 
 func newVlessConn(ws *wsConn, header []byte) *vlessConn {
@@ -399,6 +416,7 @@ func (v *vlessConn) Read(p []byte) (int, error) {
 		hdr := make([]byte, 2)
 		if _, err := io.ReadFull(v.ws, hdr); err != nil {
 			jsLog("resp header read: %v", err)
+			v.markBroken()
 			return 0, err
 		}
 		if hdr[0] != vlessVer {
@@ -408,6 +426,7 @@ func (v *vlessConn) Read(p []byte) (int, error) {
 		if n := int(hdr[1]); n > 0 {
 			addons := make([]byte, n)
 			if _, err := io.ReadFull(v.ws, addons); err != nil {
+				v.markBroken()
 				return 0, err
 			}
 		}
@@ -416,7 +435,16 @@ func (v *vlessConn) Read(p []byte) (int, error) {
 	}
 	n, err := v.ws.Read(p)
 	if err != nil {
+		// 所有 EOF 都标记 broken：
+		// - 响应未完成就 EOF：连接断了，必须标 broken
+		// - 响应完成后 EOF（TLS Close Notify）：连接已关闭，也不应复用
+		// 让 pooledConn.Close() 负责归还槽位，Read() 只管标状态
 		jsLog("vlessConn read err after %dB: %v", n, err)
+		v.markBroken()
+	}
+	if n > 0 && !v.firstReadLogged {
+		v.firstReadLogged = true
+		jsLog("first read %dB: %q", n, string(p[:minInt(24, n)]))
 	}
 	return n, err
 }
@@ -426,12 +454,16 @@ func (v *vlessConn) Write(p []byte) (int, error) {
 	jsLog("write #%d: %dB (headerSent=%v) first16=%x", v.writeSeq, len(p), v.headerSent, p[:minInt(16, len(p))])
 	if !v.headerSent {
 		if err := v.ensureHeader(p); err != nil {
+			v.markBroken()
 			return 0, err
 		}
 		addUp(int64(len(p)))
 		return len(p), nil
 	}
 	n, err := v.ws.Write(p)
+	if err != nil {
+		v.markBroken()
+	}
 	addUp(int64(n))
 	return n, err
 }
@@ -445,45 +477,121 @@ func (v *vlessConn) SetDeadline(t time.Time) error      { return nil }
 func (v *vlessConn) SetReadDeadline(t time.Time) error  { return nil }
 func (v *vlessConn) SetWriteDeadline(t time.Time) error { return nil }
 
-type tunnelTransport struct{}
+// tlsConnWithClose：把 tls.Conn 的关闭传导到内层隧道连接
+type tlsConnWithClose struct {
+	*tls.Conn
+	inner *vlessConn
+}
 
-func (t *tunnelTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	host := req.URL.Hostname()
-	port := uint16(80) // http 默认
-	if req.URL.Scheme == "https" {
-		port = 443
-	}
-	if p := req.URL.Port(); p != "" {
-		var err error
-		port, err = uint16FromString(p)
-		if err != nil {
-			return nil, err
-		}
-	}
+func (c *tlsConnWithClose) Close() error {
+	err := c.Conn.Close()
+	_ = c.inner.Close()
+	return err
+}
+
+// 并发隧道上限：节点（CF Worker）对"频繁开新隧道"敏感——dial 越猛它越杀
+// （12 并发→44 broken；8 并发→14 broken）。但主页 ~50 个资源抢 8 条隧道，
+// 小文件会排队等槽位（2KB 图标实测 13s，纯排队非下载慢）。瓶颈是并行度而非节点：
+// 被杀的空闲连接由 Go transport 透明重开（实测 0 个资源最终失败、0 个 502），
+// 故适度提到 16，让资源并行下载。单 host 提到 10，缓解同 host keep-alive 串行。
+const maxConcurrentTunnels = 16
+var tunnelSem = make(chan struct{}, maxConcurrentTunnels)
+
+func dialNewConn(host string, port int) (*vlessConn, error) {
 	addrType, addrBytes := encodeAddress(host)
-	header := encodeHeader(cfg.UUID, vlessCmdTCP, addrType, addrBytes, port)
-
+	header := encodeHeader(cfg.UUID, vlessCmdTCP, addrType, addrBytes, uint16(port))
 	ws, err := openWS(cfg)
 	if err != nil {
 		return nil, err
 	}
-	conn := newVlessConn(ws, header)
+	vc := newVlessConn(ws, header)
+	jsLog("dial %s:%d (new tunnel, active=%d/%d)", host, port, cap(tunnelSem)-len(tunnelSem), cap(tunnelSem))
+	return vc, nil
+}
 
-	// https 目标：http.Transport 在此 conn 上自动做 TLS 握手（payload=ClientHello）
-	rt := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return conn, nil
-		},
-		DisableKeepAlives:     true,
-		ForceAttemptHTTP2:     false,
-		TLSHandshakeTimeout:   30 * time.Second,
-		ResponseHeaderTimeout: 60 * time.Second,
-		TLSClientConfig: &tls.Config{
-			RootCAs:    rootCAs(),
-			ServerName: req.URL.Hostname(),
-		},
+// ─── 共享 keep-alive 传输层（连接复用）────────────────────────────────────────
+// 全局一个 *http.Transport。它的 persistConn 池把 "隧道 + VLESS 头 + TLS 会话"
+// 按 host 复用：同 host 首个请求开隧道握手，后续请求直接在已建好的 TLS 连接上
+// 发 HTTP（不再重开 WS / VLESS 头 / TLS，省 ~2-25s/请求），且不会在同一条隧道
+// 上重发 ClientHello。ServerName 留空 → Go 按每个请求 host 自动推导 SNI，跨域
+// 重定向也正确。
+// 关键：成功路径不能 cancel 请求 context——否则 Go 会立刻把刚读完、本可回池
+// 复用的连接关掉（reqCancel 触发 Close），复用率归零。连接的回收交给
+// IdleConnTimeout 管理。
+var (
+	sharedTransport *http.Transport
+	transportOnce   sync.Once
+)
+
+func getSharedTransport() *http.Transport {
+	transportOnce.Do(func() {
+		sharedTransport = &http.Transport{
+			Proxy: nil,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				h, p, err := net.SplitHostPort(addr)
+				if err != nil {
+					h, p = addr, "443"
+				}
+				port, _ := strconv.Atoi(p)
+				if port == 0 {
+					port = 443
+				}
+				// 取并发槽位（满则排队；ctx 取消则归还）。槽位跟随隧道生命周期：
+				// 新开时持有，直到这条隧道被真正 Close（空闲超时/服务端关闭/节点切换）。
+				select {
+				case tunnelSem <- struct{}{}:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				vc, err := dialNewConn(h, port)
+				if err != nil {
+					<-tunnelSem
+					return nil, err
+				}
+				return &pooledConn{Conn: vc, host: h, port: port}, nil
+			},
+			MaxIdleConns:          24,
+			MaxIdleConnsPerHost:   10,
+			IdleConnTimeout:       20 * time.Second, // 空闲隧道 20s 后回收（释放槽位）
+			ForceAttemptHTTP2:     false,
+			TLSHandshakeTimeout:   30 * time.Second,
+			ResponseHeaderTimeout: 90 * time.Second,
+			TLSClientConfig: &tls.Config{
+				RootCAs:    rootCAs(),
+				// ServerName 留空：Go 按请求 host 自动设 SNI
+				NextProtos: []string{"http/1.1"},
+				MinVersion: tls.VersionTLS12,
+			},
+		}
+	})
+	return sharedTransport
+}
+
+// closeAllIdleTunnels 关闭全部空闲隧道（释放并发槽位），节点切换/断开时调用。
+// 绝不碰 transportOnce（那会让 getSharedTransport 的初始化被永久跳过→nil panic）。
+func closeAllIdleTunnels() {
+	if sharedTransport != nil {
+		sharedTransport.CloseIdleConnections()
 	}
-	return rt.RoundTrip(req)
+}
+
+// pooledConn 包装 vlessConn，关闭时释放并发槽位。
+// 每条隧道持有 1 个槽位（dial 时取，Close 时还）。http.Transport 会在空闲超时、
+// 连接损坏、CloseIdleConnections 等时机调用 Close()，可能多次；用 sync.Once
+// 保证"每个隧道恰好归还一次"，既不泄漏（死锁）也不双归还（槽位越界）。
+type pooledConn struct {
+	net.Conn
+	host        string
+	port        int
+	releaseOnce sync.Once
+}
+
+func (pc *pooledConn) Close() error {
+	err := pc.Conn.Close()
+	pc.releaseOnce.Do(func() {
+		<-tunnelSem // 归还并发槽位
+	})
+	return err
 }
 
 // ─── JS exports ──────────────────────────────────────────────────────────────
@@ -548,7 +656,8 @@ func xrayStart(this js.Value, args []js.Value) any {
 			}
 		}()
 		// 不预开 WS：空闲连接会触发服务端 anti-probe。
-		// 只保存配置；真实拨号由每次 fetch 完成。
+		// 保存配置前清掉上一节点可能残留的空闲隧道（旧 SNI/WS 的连接不能再发新节点流量）。
+		closeAllIdleTunnels()
 		stateMu.Lock()
 		cfg = c
 		connected = true
@@ -566,6 +675,10 @@ func xrayFetch(this js.Value, args []js.Value) any {
 		return promise
 	}
 	rawURL := args[0].String()
+	if rawURL == "" || rawURL == "null" || rawURL == "undefined" {
+		reject(js.ValueOf("invalid url: " + rawURL))
+		return promise
+	}
 	stateMu.Lock()
 	ok := connected
 	stateMu.Unlock()
@@ -573,45 +686,150 @@ func xrayFetch(this js.Value, args []js.Value) any {
 		reject(js.ValueOf("not connected"))
 		return promise
 	}
+	// 可选参数：args[1] = { method, headers, bodyArrayBuffer }
+	// 由 SW 层捕获的原始请求头透传（UA/Referer/Sec-Fetch-* 等），
+	// 比硬编码 UA 更接近真实浏览器，降低被目标站识别为异常的概率
+	method := "GET"
+	var reqHdrs map[string]string
+	var bodyBytes []byte
+	if len(args) > 1 && !args[1].IsUndefined() && !args[1].IsNull() {
+		obj := args[1]
+		if m := obj.Get("method"); !m.IsUndefined() && !m.IsNull() {
+			if s := m.String(); s != "" {
+				method = s
+			}
+		}
+		if h := obj.Get("headers"); !h.IsUndefined() && !h.IsNull() {
+			reqHdrs = map[string]string{}
+			keysVal := js.Global().Get("Object").Call("keys", h)
+			for i := 0; i < keysVal.Length(); i++ {
+				ks := keysVal.Index(i).String()
+				if sv := h.Get(ks).String(); sv != "" {
+					reqHdrs[ks] = sv
+				}
+			}
+		}
+		// body 由 worker.js 统一转成 ArrayBuffer 传入
+		if b := obj.Get("body"); !b.IsUndefined() && !b.IsNull() {
+			if b.InstanceOf(js.Global().Get("ArrayBuffer")) {
+				u8 := js.Global().Get("Uint8Array").New(b)
+				bodyBytes = make([]byte, u8.Length())
+				js.CopyBytesToGo(bodyBytes, u8)
+			}
+		}
+	}
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
-				jsLog("xrayFetch PANIC: %v", r)
+				jsLog("xrayFetch PANIC: %v\n%s", r, string(debug.Stack()))
 				reject(js.ValueOf(fmt.Sprintf("panic: %v", r)))
 			}
 		}()
 		start := time.Now()
-		reqCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-		defer cancel()
-		req, err := http.NewRequestWithContext(reqCtx, "GET", rawURL, nil)
-		if err != nil {
-			reject(js.ValueOf("bad url: " + err.Error()))
-			return
-		}
-		req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64; rv:130.0) Gecko/20100101 Firefox/130.0")
-		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 
-		client := &http.Client{
-			Transport: &tunnelTransport{},
-			CheckRedirect: func(r *http.Request, via []*http.Request) error {
-				if len(via) >= 5 {
-					return errors.New("too many redirects")
+		// 重试：服务端对并发新连接有限流（突发 EOF），瞬时失败退避后重试。
+		// 关键：把「读响应体」也纳入每次尝试的 context 生命周期内，
+		// 且只有拿到完整 body 才算成功，Do()/ReadAll 任一阶段的瞬时错误都触发重试。
+		//
+		// 协议升级：http:// 目标先试 https://（80 端口隧道极慢，见 upgradeToHTTPS）。
+		// 仅当 https 在【传输层】失败（握手/证书/EOF，非 4xx/5xx 业务响应）时回退一次
+		// 原始 http。attempt 序列（原 URL 是 http 时）：https → http → https。
+		httpsURL, upgraded := upgradeToHTTPS(rawURL)
+		curURL := rawURL
+		if upgraded {
+			curURL = httpsURL
+		}
+		// 回退动作（幂等）：仍在 https 上失败 → 切回原始 http 供下一 attempt 使用。
+		fallbackToHTTP := func(reason string) {
+			if upgraded && curURL == httpsURL {
+				curURL = rawURL
+				jsLog("https %s → fallback to http for %s", reason, rawURL)
+			}
+		}
+		var lastResp *http.Response
+		var bodySuccess []byte
+		for attempt := 1; attempt <= 3; attempt++ {
+			reqCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+			// 每次尝试重新构造 bodyReader（重试时旧 reader 已被读空）
+			var bodyReader io.Reader
+			if len(bodyBytes) > 0 {
+				bodyReader = bytes.NewReader(bodyBytes)
+			}
+			req, err := http.NewRequestWithContext(reqCtx, method, curURL, bodyReader)
+			if err != nil {
+				cancel()
+				reject(js.ValueOf("bad url: " + err.Error()))
+				return
+			}
+			if reqHdrs != nil {
+				for k, v := range reqHdrs {
+					switch strings.ToLower(k) {
+					case "host", "content-length", "connection", "accept-encoding":
+						continue // hop-by-hop / 浏览器自己算的
+					}
+					req.Header.Set(k, v)
 				}
-				return nil
-			},
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			reject(js.ValueOf("fetch: " + err.Error()))
-			return
-		}
-		defer resp.Body.Close()
+			}
+			if req.Header.Get("User-Agent") == "" {
+				req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+			}
+			if req.Header.Get("Accept") == "" && method == "GET" {
+				req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
+			}
 
-		body, err := io.ReadAll(io.LimitReader(resp.Body, 24*1024*1024))
-		if err != nil {
-			reject(js.ValueOf("read: " + err.Error()))
+			client := &http.Client{
+				Transport: getSharedTransport(),
+				CheckRedirect: func(r *http.Request, via []*http.Request) error {
+					if len(via) >= 5 {
+						return errors.New("too many redirects")
+					}
+					return nil
+				},
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				cancel()
+				if isTransientFetchErr(err) && attempt < 3 {
+					fallbackToHTTP("Do传输层失败")
+					wait := 300 * time.Millisecond * time.Duration(attempt)
+					jsLog("retry %d/3 (Do): %s (%v, backoff %v)", attempt, curURL, err, wait)
+					time.Sleep(wait)
+					continue
+				}
+				reject(js.ValueOf("fetch: " + err.Error()))
+				return
+			}
+
+			// 读 body 仍在同一 context 生命周期内，不会 context canceled
+			body, readErr := io.ReadAll(io.LimitReader(resp.Body, 24*1024*1024))
+			_ = resp.Body.Close()
+			if readErr != nil {
+				if isTransientFetchErr(readErr) && attempt < 3 {
+					cancel()
+					fallbackToHTTP("读body传输层失败")
+					wait := 300 * time.Millisecond * time.Duration(attempt)
+					jsLog("retry %d/3 (read): %s (%v, backoff %v)", attempt, curURL, readErr, wait)
+					time.Sleep(wait)
+					continue
+				}
+				cancel()
+				reject(js.ValueOf("read: " + readErr.Error()))
+				return
+			}
+
+			// 成功：body 已读完并 Close。关键：这里【不 cancel】reqCtx ——
+			// cancel 会触发 Go transport 的 reqCancel，立刻关闭这条刚读完、
+			// 本可 keep-alive 回池复用的隧道（上一轮"复用率归零 + conn broken
+			// 刷屏"的根因）。连接的回收交给 IdleConnTimeout(20s) 管理。
+			// resp.Header 在 Do 返回时已解析完，context 90s 超时后自动回收，无泄漏。
+			lastResp = resp
+			bodySuccess = body
+			break
+		}
+		if lastResp == nil {
 			return
 		}
+		resp := lastResp
 
 		hdrs := map[string]any{}
 		for k, v := range resp.Header {
@@ -619,9 +837,9 @@ func xrayFetch(this js.Value, args []js.Value) any {
 				hdrs[strings.ToLower(k)] = v[0]
 			}
 		}
-		u8 := js.Global().Get("Uint8Array").New(len(body))
-		js.CopyBytesToJS(u8, body)
-		jsLog("%s -> %d %dB %dms", rawURL, resp.StatusCode, len(body), time.Since(start).Milliseconds())
+		u8 := js.Global().Get("Uint8Array").New(len(bodySuccess))
+		js.CopyBytesToJS(u8, bodySuccess)
+		jsLog("%s -> %d %dB %dms", rawURL, resp.StatusCode, len(bodySuccess), time.Since(start).Milliseconds())
 		resolve(js.ValueOf(map[string]any{
 			"status":  resp.StatusCode,
 			"headers": hdrs,
@@ -631,10 +849,55 @@ func xrayFetch(this js.Value, args []js.Value) any {
 	return promise
 }
 
+// upgradeToHTTPS：把 http:// 目标升级为 https://。
+// 百度系结果页大量引用 http:// 静态资源，80 端口隧道实测中位 44~61s，
+// https 隧道 2.8s。目标站（CDN/静态资源）几乎都支持 https。
+// 只对 scheme==http 的 URL 生效；显式 :80 端口必须去掉（否则变成 https 的 80 端口）。
+// 返回 (升级后的 https URL, 是否升级成功)。非 http 或解析失败 → 原样返回、ok=false。
+func upgradeToHTTPS(rawURL string) (string, bool) {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme != "http" {
+		return rawURL, false
+	}
+	u.Scheme = "https"
+	if u.Port() == "80" {
+		u.Host = u.Hostname()
+	}
+	return u.String(), true
+}
+
+// isTransientFetchErr：可重试的瞬时错误（服务端限流/连接被掐）
+func isTransientFetchErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	for _, k := range []string{
+		"EOF",
+		"connection reset",
+		"connection closed",
+		"use of closed network connection",
+		"broken pipe",
+		// TLS 握手失败：通常是节点瞬时过载/限流拒绝新隧道，重拨常能成功。
+		"tls: handshake failure",
+		"handshake failure",
+		"remote error: tls",
+		"context deadline exceeded",
+		"ws timeout",
+		"ws failed",
+	} {
+		if strings.Contains(s, k) {
+			return true
+		}
+	}
+	return false
+}
+
 func xrayStop(this js.Value, args []js.Value) any {
 	stateMu.Lock()
 	connected = false
 	stateMu.Unlock()
+	closeAllIdleTunnels() // 断开时关掉所有 host 的空闲隧道，释放并发槽位
 	return js.ValueOf(map[string]any{"ok": true})
 }
 

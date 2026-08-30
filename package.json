@@ -9,5 +9,8 @@
   },
   "dependencies": {
     "selfsigned": "^2.4.1"
+  },
+  "devDependencies": {
+    "acorn": "^8.18.0"
   }
 }

@@ -5,7 +5,7 @@ import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
-const PORT = 12345;
+const PORT = parseInt(process.env.PORT || "12346", 10);
 const HOST = '0.0.0.0';
 
 const mime = {
@@ -19,6 +19,7 @@ const mime = {
 
 let cert, key;
 try {
+  throw new Error('skip selfsigned — use existing cert.pem/key.pem'); // npm 离线时 import 会挂起
   const mod = await import('selfsigned');
   const generate = mod.generate || mod.default?.generate || mod.default;
   if (typeof generate !== 'function') throw new Error('selfsigned generate not found');
@@ -79,6 +80,11 @@ const server = https.createServer({ cert, key }, (req, res) => {
       'Content-Type': mime[ext] || 'application/octet-stream',
       'Cache-Control': 'no-store',
     };
+    if (url === '/sw.js') {
+      // SW 必须以可执行的 JS MIME 返回（浏览器强校验）
+      headers['Content-Type'] = 'application/javascript; charset=utf-8';
+      headers['Service-Worker-Allowed'] = '/';
+    }
     res.writeHead(200, headers);
     const stream = fs.createReadStream(file);
     stream.on('error', (err) => {
@@ -96,8 +102,51 @@ const server = https.createServer({ cert, key }, (req, res) => {
 
 server.on('error', (err) => console.error('[serve] server error', err));
 
-server.listen(PORT, HOST, () => {
-  console.log(`Serving https://127.0.0.1:${PORT}  (also https://localhost:${PORT})`);
-  console.log(`Root: ${root}`);
-  console.log('若浏览器提示证书风险，请选“高级 → 继续前往 127.0.0.1（不安全）”，Firefox 若仍 NS_ERROR_NET_EMPTY_RESPONSE，请确保访问 https://127.0.0.1 而非 http，并尝试无痕窗口。');
-});
+
+// ─── HTTP 模式（SW 在 http://127.0.0.1 也是安全上下文，绕过自签证书问题）───
+// 默认 HTTP 模式（SW 需要 http://127.0.0.1 才能注册）
+{
+
+  const http = await import('http');
+  const handler = (req, res) => {
+    let url = (req.url || '/').split('?')[0];
+    try { url = decodeURIComponent(url); } catch {}
+    if (url === '/') url = '/index.html';
+    const file = path.normalize(path.join(root, url));
+    if (!file.startsWith(root)) { res.writeHead(403); res.end('forbidden'); return; }
+    if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) { res.writeHead(404, {'Content-Type':'text/plain'}); res.end('not found: ' + url); return; }
+    const ext = path.extname(file).toLowerCase();
+    const headers = { 'Content-Type': mime[ext] || 'application/octet-stream', 'Cache-Control': 'no-store' };
+    if (url === '/sw.js') {
+      headers['Content-Type'] = 'application/javascript; charset=utf-8';
+      headers['Service-Worker-Allowed'] = '/';
+    }
+    res.writeHead(200, headers);
+    fs.createReadStream(file).pipe(res);
+  };
+  http.createServer(handler).listen(PORT, HOST, () => {
+    console.log(`[serve] HTTP mode: Serving http://127.0.0.1:${PORT}  （Service Worker 可正常注册）`);
+  });
+}
+
+// ─── 附带 HTTPS 入口（12346）：老书签 https://127.0.0.1:12345 的补救 ──────
+// 无法在 12345 上同时说两种协议；在 4443/12346 起 https，纯 302 引导到 http。
+try {
+  const certFile = path.join(root, 'cert.pem');
+  const keyFile = path.join(root, 'key.pem');
+  if (fs.existsSync(certFile) && fs.existsSync(keyFile)) {
+    const httpMod = await import('http');
+    const httpsMod = await import('https');
+    const redirectHttps = httpsMod.createServer({ cert: fs.readFileSync(certFile), key: fs.readFileSync(keyFile) }, (req, res) => {
+      res.writeHead(302, { Location: `http://127.0.0.1:${PORT}${req.url}` });
+      res.end();
+    });
+    redirectHttps.listen(12443, HOST, () => console.log('[serve] https://127.0.0.1:12443 → 302 → http://127.0.0.1:' + PORT));
+    redirectHttps.on('error', () => {});
+  }
+} catch {}
+
+// 老书签还指向 https://127.0.0.1:12345 —— 在同端口上再挂一个"TLS 探测 + 302"
+// 做不到（同一 socket 不能既说 TLS 又说明文）。退而求其次：
+// HTTP 主服务保持不变，用户需手动用 http:// 访问。
+
