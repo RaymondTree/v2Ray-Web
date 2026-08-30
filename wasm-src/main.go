@@ -389,7 +389,8 @@ func (v *vlessConn) markBroken() {
 	v.readMu.Lock()
 	v.broken = true
 	v.readMu.Unlock()
-	jsLog("conn broken %s", v.dest)
+	// 不再逐条打日志：keep-alive 下对端空闲关闭/我们主动 close_notify 都会走这里，
+	// 每个资源页面几十次，纯噪音。真正的故障在 Read/Write 的错误路径单独报。
 }
 
 func newVlessConn(ws *wsConn, header []byte) *vlessConn {
@@ -435,10 +436,13 @@ func (v *vlessConn) Read(p []byte) (int, error) {
 	}
 	n, err := v.ws.Read(p)
 	if err != nil {
-		// 所有 EOF 都标记 broken：
-		// - 响应未完成就 EOF：连接断了，必须标 broken
-		// - 响应完成后 EOF（TLS Close Notify）：连接已关闭，也不应复用
-		// 让 pooledConn.Close() 负责归还槽位，Read() 只管标状态
+		if err == io.EOF {
+			// 干净关闭：对端空闲超时或 TLS close_notify。属正常连接生命周期，
+			// Go http.Transport 下次请求自动重拨（GET 透明重试），只标记不报日志。
+			v.markBroken()
+			return 0, err
+		}
+		// 非 EOF 的读错误才是真故障（reset/broken pipe 等）
 		jsLog("vlessConn read err after %dB: %v", n, err)
 		v.markBroken()
 	}

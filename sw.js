@@ -81,7 +81,10 @@ const LOCAL_FILES = new Set(['/', '/index.html', '/app.js', '/worker.js', '/sw.j
 // 每次导航都重新走隧道下载全部资源是搜索页慢的主因。把这些 200 响应缓存到
 // Cache Storage，后续请求 cache-first，直接命中本地，省掉隧道下载。
 // 只缓存可判"不可变"的 CDN host，绝不动主文档（www.baidu.com/s?wd= 是动态结果）。
-const CDN_CACHE = 'v2ray-cdn-v1';
+// ⚠️ v2：v1 桶里可能存有残缺响应（历史 bug：缓存副本与页面响应共享同一流，
+// 页面侧 1 字节 → 缓存里 1 字节 CSS → 样式全失效 → 图片"变大"）。
+// activate 会删除所有旧 v2ray-cdn* 桶，本文件首次接管即清掉污染缓存。
+const CDN_CACHE = 'v2ray-cdn-v2';
 const CDN_HOST_RE = /\.(bdstatic|bcebos|githubassets|gstatic|jsdelivr|unpkg|cloudfront|akamaihd|akamai|fastly|bootcdn|staticfile)\./;
 function isCacheable(targetUrl){
   try{
@@ -222,16 +225,20 @@ self.addEventListener('fetch', (event) => {
       const out = new Response(buf, { status: resp.status || 502, statusText: '', headers: respHeaders });
       // 仅缓存成功的 GET 静态资源（CDN 域，URL 不可变）。
       // 跨源写入 Cache Storage 要求响应带 Access-Control-Allow-Origin，
-      // 否则 cache.put 抛 InvalidStateError（这是之前缓存 0 条的根因）。
+      // 否则 cache.put 抛 InvalidStateError。
+      // ⚠️ 关键：必须用 out.clone() 生成独立流——Response.body 是
+      // ReadableStream，若缓存副本与页面响应共享同一流，两者争抢消费，
+      // 页面拿到的 body 会被截断（CSS 只剩 1 字节 → 样式全失效）。
       if (req.method === 'GET' && (resp.status || 502) === 200 && isCacheable(targetUrl)) {
-        try {
+        // 防御：绝不缓存 0 字节/异常短小响应（上游半截数据会污染缓存）
+        if (buf.byteLength > 0) {
+          try {
           const target = new URL(targetUrl);
           const crossOrigin = target.origin !== self.location.origin;
-          // 返回给页面的响应保持原样（iframe 走同源 /__sw-proxy，不需要 CORS 头）；
-          // 只有缓存副本注入 ACAO，让跨源 cache.put 通过。
+          const clone = out.clone();
           const cacheable = crossOrigin
-            ? new Response(out.body, { status: out.status, statusText: out.statusText, headers: Object.assign({}, respHeaders, { 'access-control-allow-origin': '*' }) })
-            : out;
+            ? new Response(clone.body, { status: out.status, statusText: out.statusText, headers: Object.assign({}, respHeaders, { 'access-control-allow-origin': '*' }) })
+            : clone;
           const cache = await caches.open(CDN_CACHE);
           await cache.put(targetUrl, cacheable);
           cacheStores++;
@@ -239,6 +246,7 @@ self.addEventListener('fetch', (event) => {
         } catch (_e) {
           cachePutError = String(_e && _e.message ? _e.message : _e);
           console.warn('[sw] CACHE-STORE failed:', cachePutError);
+        }
         }
       }
       return out;
