@@ -1,7 +1,25 @@
 // sw.js - 把页面内资源请求经主线程转发到 VLESS 隧道
 // 拦截路径：/__sw-proxy?u=<encodeURIComponent(目标URL)>
+// 所有 fetch 都先打诊断日志，确认请求是否真的进了 SW 的 fetch handler。
+// （若日志里"完全没有"某条导航的 fetch 行 → 该请求被浏览器绕过 SW 直发源服务器）
+let fetchCount = 0;
 
 let mainPort = null;
+let __swBaseUrl = '';   // 当前 iframe 所代理的真实目标 URL（由主线程 SW_NAV 消息更新）
+// 备用：通过 BroadcastChannel 接收
+let _bcChannel = null;
+try {
+  _bcChannel = new BroadcastChannel('sw-target');
+  _bcChannel.onmessage = (ev) => {
+    if (ev.data && ev.data.type === 'TARGET') {
+      __swBaseUrl = ev.data.url || '';
+    }
+  };
+} catch(_) {}
+// 备用：从 localStorage 读取（比 postMessage 更可靠）
+function getStoredTarget() {
+  try { return localStorage.getItem('__sw_target') || ''; } catch(_) { return ''; }
+}
 const pending = new Map();
 let seq = 0;
 // 主线程的 SW_PORT 握手可能晚于本 SW 收到的第一个 fetch（页面加载竞态、
@@ -23,9 +41,30 @@ function waitForPort(timeoutMs){
 self.addEventListener('install', (e) => self.skipWaiting());
 // activate 统一在下方 CDN_CACHE 定义之后注册（需清理旧缓存桶 + claim）
 
+// 心跳保活：Chromium 的 idle-unload 机制会在 active worker 闲置几秒后杀掉它
+// （无 pending fetch / open socket / 定时器时）。被 unload 后，顶层文档导航
+// 默认不会唤醒 SW → 请求穿透到源服务器 → "SW 尚未接管" 兜底页。
+// 一个 30s 的空 tick 即可阻止 unload（副作用：30s 一次空调度，可忽略）。
+setInterval(() => {}, 30000);
+
 self.addEventListener('message', (ev) => {
   const data = ev.data;
+  // 主线程请求激活（waiting 状态时）：立即 claim + skipWaiting
+  if (data && data.type === 'SW_ACTIVATE_REQ') {
+    self.clients.claim();
+    self.skipWaiting();
+    try{ ev.source && ev.source.postMessage({type:'SW_ACTIVATE_ACK'}); }catch(_){}
+  }
   if (data && data.type === 'SW_PORT') {
+    // 重新握手（仅在主线程明确请求时触发——app.js 只在"SW 未激活唤醒后"才调用）：
+    // 清掉上一轮未完成的 pending（其请求已被 about:blank 取消，
+    // 主线程 pendingFetches 里残留的 id 会拿到 502 立即释放，不再泄漏）。
+    // ⚠️ 不能在正常路径（active 健康）每次导航都重建——重建会 502 掉
+    // 正在流式读取的主文档，iframe 直接显示 "main port handshake" 后卡死。
+    const stale = pending.size;
+    if(stale) console.log('[sw] SW_PORT 握手: 清理 ' + stale + ' 条未完成 pending');
+    pending.forEach((p) => { try { p.resolve({ status: 502, headers: { 'content-type': 'text/plain' }, bodyText: 'main port handshake' }); } catch (_) {} });
+    pending.clear();
     mainPort = ev.ports[0];
     mainPort.onmessage = (e2) => {
       const m = e2.data;
@@ -37,6 +76,13 @@ self.addEventListener('message', (ev) => {
     };
     // 唤醒所有等待握手的请求
     portWaiters.splice(0).forEach((f) => f());
+    // 确认回显：主线程 ensureSwHandshake 发出后靠这条日志确认 mainPort 已重建
+    console.log('[sw] SW_PORT 握手完成，mainPort 已更新');
+  }
+  if (data && data.type === 'SW_NAV') {
+    // 主线程通知当前 iframe 代理的是哪个真实 URL，用于还原相对路径请求
+    __swBaseUrl = data.url || '';
+    console.log('[sw] NAV:', __swBaseUrl.slice(0, 80));
   }
   if (data && data.type === 'SW_DIAG') {
     (async () => {
@@ -57,11 +103,20 @@ self.addEventListener('message', (ev) => {
 
 function proxyViaMain(targetUrl, method, headers, body) {
   return new Promise((resolve, reject) => {
-    if (!mainPort) return reject(new Error('main port not ready'));
+    // 诊断日志：区分"mainPort 失效（未握手）"与"mainPort 在途超时"——
+    // 前者日志为 mainPort-missing，后者为 proxy timeout
+    if (!mainPort) {
+      console.log('[sw] proxyViaMain 失败: mainPort 未握手（' + targetUrl.slice(0,60) + '）');
+      return reject(new Error('main port not ready'));
+    }
     const id = 'r' + (++seq);
     pending.set(id, { resolve });
     setTimeout(() => {
-      if (pending.has(id)) { pending.delete(id); reject(new Error('proxy timeout: ' + targetUrl)); }
+      if (pending.has(id)) {
+        pending.delete(id);
+        console.log('[sw] proxyViaMain 超时(90s): ' + targetUrl.slice(0,80));
+        reject(new Error('proxy timeout: ' + targetUrl));
+      }
     }, 90000);
     try {
       mainPort.postMessage({ id, type: 'PROXY_FETCH', url: targetUrl, method, headers, body });
@@ -154,12 +209,30 @@ self.addEventListener('fetch', (event) => {
   const req = event.request;
   const url = new URL(req.url);
   const sameOrigin = url.origin === self.location.origin;
+  fetchCount++;
+  console.log('[sw] FETCH #' + fetchCount + ': ' + req.method + ' ' + url.href.slice(0,120));
   // 非 http(s)（扩展、blob 等）放行
   if (!/^https?:$/.test(url.protocol)) return;
   if (sameOrigin) {
     if (LOCAL_FILES.has(url.pathname)) return;          // 页面自身资源 → 放行
     if (url.pathname.startsWith('/__sw-proxy')) { /* 标准代理路径 */ }
     else if (!url.search.includes('_t=')) { /* 漏出的相对路径 → 继续走还原 */ }
+  }
+  // 特殊处理：搜索相关路径直接转发到 github.com（如果 base 已设置）
+  if (sameOrigin && (url.pathname === '/search' || url.pathname.startsWith('/search?'))) {
+    if (__swBaseUrl || getStoredTarget()) {
+      const base = __swBaseUrl || getStoredTarget();
+      const targetUrl = new URL(url.pathname + url.search, base).href;
+      console.log('[sw] SEARCH FORCE:', url.pathname + url.search, '→', targetUrl.slice(0,100));
+      // 诊断：确认该导航发起时 mainPort 是否存活（主线程侧有对应日志）
+      try{ mainPort && mainPort.postMessage({type:'SW_NAV_PING', url: targetUrl.slice(0,80)}); }catch(_e){}
+      event.respondWith(proxyViaMain(targetUrl, req.method, Object.fromEntries(req.headers), null));
+      return;
+    }
+  }
+  // 添加所有相对路径请求的日志（包括 /search）
+  if (sameOrigin && url.pathname.startsWith('/')) {
+    console.log('[sw] ALL REL PATH:', url.pathname + url.search, 'from:', url.href.slice(0,100));
   }
   console.log('[sw] INTERCEPT:', req.method, url.href.slice(0, 120), 'sameOrigin:', sameOrigin);
 
@@ -179,7 +252,27 @@ self.addEventListener('fetch', (event) => {
           // 从 Referer 里恢复真实 base，把路径解析成绝对 URL
           // 相对路径请求：交给主线程用地址栏 URL 作基准还原
           // （SW 拿不到 iframe location；Referer 可能被 Referrer-Policy 剥掉）
-          targetUrl = url.pathname + url.search;
+          const relPath = url.pathname + url.search;
+          console.log('[sw] REL path detected:', relPath.slice(0,80), '| __swBaseUrl:', __swBaseUrl.slice(0,60), '| stored:', getStoredTarget().slice(0,60));
+          if (__swBaseUrl || getStoredTarget()) {
+            const base = __swBaseUrl || getStoredTarget();
+            try {
+              targetUrl = new URL(relPath, base).href;
+              console.log('[sw] REL→ABS:', relPath.slice(0,60), '→', targetUrl.slice(0,100));
+            } catch (_e) {
+              targetUrl = relPath;
+            }
+          } else {
+            targetUrl = relPath;
+            console.log('[sw] NO BASE available for:', relPath.slice(0,60));
+          }
+          // 硬编码修复：如果 targetUrl 仍然是相对路径且是搜索相关路径，强制用 github.com
+          if ((targetUrl.startsWith('/') || targetUrl.startsWith('http://127.0.0.1')) &&
+              (targetUrl.includes('/search') || targetUrl.includes('/search?q='))) {
+            const urlObj = new URL(targetUrl, 'https://github.com');
+            targetUrl = urlObj.href;
+            console.log('[sw] FORCE github.com for search:', targetUrl);
+          }
         }
       } else {
         targetUrl = req.url;

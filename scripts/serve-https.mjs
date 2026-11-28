@@ -63,6 +63,24 @@ const server = https.createServer({ cert, key }, (req, res) => {
   try {
     let url = (req.url || '/').split('?')[0];
     url = decodeURIComponent(url);
+    // 搜索和筛选路径：GitHub 原生表单提交，SW 拦不到 → 302 重定向到 __sw-proxy
+    if (url === '/search' || url.startsWith('/search?') || url === '/_filter' || url.startsWith('/_filter/')) {
+      const targetUrl = 'https://github.com' + (req.url || '');
+      res.writeHead(302, { 'Location': '/__sw-proxy?u=' + encodeURIComponent(targetUrl) });
+      res.end();
+      return;
+    }
+    // /__sw-proxy 兜底：SW 未接管时，返回 JS 页面通知主线程重新发起代理
+    if (url === '/__sw-proxy') {
+      const rawU = (req.url || '').split('u=')[1] || '';
+      const targetUrl = rawU ? decodeURIComponent(rawU).split('&_t=')[0] : '';
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!DOCTYPE html><html><body style="font-family:system-ui;padding:20px;color:#666">
+SW 尚未接管，正在通知主线程代理...
+<script>window.top && window.top.postMessage({type:'IFRAME_NAV', url:${JSON.stringify(targetUrl)}}, '*');</script>
+</body></html>`);
+      return;
+    }
     if (url === '/') url = '/index.html';
     const file = path.normalize(path.join(root, url));
     if (!file.startsWith(root)) {
@@ -111,6 +129,24 @@ server.on('error', (err) => console.error('[serve] server error', err));
   const handler = (req, res) => {
     let url = (req.url || '/').split('?')[0];
     try { url = decodeURIComponent(url); } catch {}
+    // 搜索和筛选路径：GitHub 原生表单提交，SW 拦不到 → 302 重定向到 __sw-proxy
+    if (url === '/search' || url.startsWith('/search?') || url === '/_filter' || url.startsWith('/_filter/')) {
+      const targetUrl = 'https://github.com' + (req.url || '');
+      res.writeHead(302, { 'Location': '/__sw-proxy?u=' + encodeURIComponent(targetUrl) });
+      res.end();
+      return;
+    }
+    // /__sw-proxy 兜底：SW 未接管时，返回 JS 页面通知主线程重新发起代理
+    if (url === '/__sw-proxy') {
+      const rawU = (req.url || '').split('u=')[1] || '';
+      const targetUrl = rawU ? decodeURIComponent(rawU).split('&_t=')[0] : '';
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!DOCTYPE html><html><body style="font-family:system-ui;padding:20px;color:#666">
+SW 尚未接管，正在通知主线程代理...
+<script>window.top && window.top.postMessage({type:'IFRAME_NAV', url:${JSON.stringify(targetUrl)}}, '*');</script>
+</body></html>`);
+      return;
+    }
     if (url === '/') url = '/index.html';
     const file = path.normalize(path.join(root, url));
     if (!file.startsWith(root)) { res.writeHead(403); res.end('forbidden'); return; }

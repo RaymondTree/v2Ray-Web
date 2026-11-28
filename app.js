@@ -1,4 +1,4 @@
-// v2Ray-on-Browser - 主线程
+// v2Ray-Web - 主线程
 
 // 解析 vless://uuid@host:port?params 链接，返回 VlessConfig 或 null
 function parseVless(link){
@@ -167,20 +167,208 @@ function initWorker(){
 }
 
 let pendingFetches = new Map();
+// 用于主线程和 SW 共享目标 URL 的广播通道
+let _swChannel = null;
+try { _swChannel = new BroadcastChannel('sw-target'); } catch(_) {}
 
 // 页面导航：iframe 直接指向 SW 代理路径（SW 拦截 → 隧道 → 主线程重写 HTML）
-function proxyFetch(url){
-  if(!swReady){ pushLog('warn','Service Worker 未就绪，无法代理浏览'); els.browserStatus.textContent='SW 未就绪'; return; }
-  if(state!=='connected'){ pushLog('warn','未连接，无法代理请求: '+url); els.browserStatus.textContent='未连接'; return; }
-  reqCount++; els.statReq.textContent=reqCount;
-  pushLog('info',`HTTP ${url}`);
-  els.browserStatus.textContent='加载中…';
-  const u = new URL(url);
-  els.inpUrl.value = url;
-  saveUrl();
-  // cache-buster 保证同 URL 重复导航也触发 SW fetch
-  els.browserView.src = '/__sw-proxy?u=' + encodeURIComponent(u.href) + '&_t=' + Date.now();
+// srcdoc 会导致 <script type="module"> 无法解析相对路径，必须用真实 src
+let _currentProxyTarget = ''; // 当前 iframe 代理的真实目标 URL（用于向 iframe 注入 __swBase）
+let _resolvedProxyTarget = ''; // 已被 SW 成功代理（主文档 200）的目标 URL。
+// 与 _currentProxyTarget 的区别：后者在"发起导航前"就赋值，前者在"隧道回传 200 后"才赋值。
+// IFRAME_NAV 去重必须用前者——"目标 URL 相同"不等于"已成功"，漏到服务器时前者仍为空。
+let _iframeNavLast = '';      // E：最近一次放行的 IFRAME_NAV URL
+let _iframeNavLastTs = 0;    // E：其时间戳（同 URL 1 秒防抖）
+// 销毁当前网页：无条件切 about:blank 让浏览器取消旧 iframe 里所有在途 fetch
+// （SW 隧道请求随之中断、并发槽位立即归还）。
+// 不读 contentWindow.location（cross-origin 文档会抛 SecurityError），
+// 也不读 src 属性（导航进行中读到的是旧值）——直接赋值，about:blank 幂等。
+function destroyCurrentPage(){
+  const before = String(els.browserView.src);
+  try{
+    els.browserView.src = 'about:blank';
+    // src 赋值是同步设置属性，但浏览器真正取消导航是异步的——
+    // 这里只能报"已发起销毁"，60ms 后的 load 事件才是"销毁完成"的确认
+    console.log('[main] destroyCurrentPage: 开始销毁，销毁前 src=', before.slice(0,100), '→ 目标 about:blank');
+    pushLog('info','销毁当前网页: ' + (before.indexOf('about:blank')===0 ? '已是 about:blank（跳过实际销毁）' : 'about:blank（取消在途请求）'));
+  }catch(_e){
+    console.log('[main] destroyCurrentPage: 销毁失败:', _e.message);
+    pushLog('warn','销毁当前网页失败: ' + _e.message);
+  }
 }
+let _destroyTimer = null;
+function proxyFetch(url){
+  // 先无条件销毁旧网页（无论是否仍在加载中）——连接状态检查在销毁之后，
+  // 这样即使 SW 未就绪/未连接，旧站点的在途请求也会被清掉
+  console.log('[main] proxyFetch 开始:', url.slice(0,80), 'swReady=', swReady, 'state=', state);
+  destroyCurrentPage();
+  clearTimeout(_destroyTimer);
+  _destroyTimer = setTimeout(async function(){
+    if(!swReady){ pushLog('warn','Service Worker 未就绪，无法代理浏览'); els.browserStatus.textContent='SW 未就绪'; return; }
+    if(state!=='connected'){ pushLog('warn','未连接，无法代理请求: '+url); els.browserStatus.textContent='未连接'; return; }
+    // about:blank 取消旧文档需要一帧；60ms 后此刻旧文档的在途请求已全部中断，
+    // 并发槽位空着，新导航直接走隧道
+    console.log('[main] proxyFetch 60ms 后: 发起新导航', url.slice(0,80));
+    reqCount++; els.statReq.textContent=reqCount;
+    pushLog('info',`HTTP ${url}`);
+    els.browserStatus.textContent='加载中…';
+    const u = new URL(url, window.location.href);
+    // 如果是代理 URL，提取真实目标 URL 显示在地址栏
+    let displayUrl = url;
+    if(url.startsWith('/__sw-proxy')){
+      try{
+        const rawU = u.searchParams.get('u');
+        if(rawU) displayUrl = rawU;
+      }catch(_e){}
+    }
+    _currentProxyTarget = displayUrl;
+    // 发起新导航 = 尚未确认成功；若本次落到服务器兜底页，IFRAME_NAV 回来时必须放行重试
+    _resolvedProxyTarget = '';
+    els.inpUrl.value = displayUrl;
+    saveUrl();
+    // 通知 SW 当前代理页面的真实目标 URL，用于还原相对路径请求
+    // （port 可能已因 SW 换代失效，ensureSwHandshake 会在需要时重建）
+    try{ swPort && swPort.postMessage({type:'SW_NAV', url:displayUrl}); }catch(_e){}
+    // 通过 BroadcastChannel 发送给 SW（比 localStorage 更可靠）；静默失败，勿刷屏
+    _swChannel?.postMessage?.({type:'TARGET', url:displayUrl});
+    // 存储到 localStorage（备用）
+    try{ localStorage.setItem('__sw_target', displayUrl); }catch(_e){}
+    const proxyUrl = '/__sw-proxy?u=' + encodeURIComponent(displayUrl) + '&_t=' + Date.now();
+    // 诊断 + 兜底 B：发导航前确认 SW 处于激活态。
+    // 注意用 getRegistration() 取【活动】注册表——浏览器同时允许一个 inactive 的
+    // 残留 registration，getRegistration() 可能返回它（active=null, state=undefined），
+    // 这是上几轮"active=false 但实际 SW 健康"误判的来源。
+    try{
+      let reg = await navigator.serviceWorker.getRegistration();
+      if(reg && !reg.active && reg.installing){
+        // 残留 inactive 注册表 + 正在安装新 worker：等安装/激活完成再取
+        try{ await reg.installing; }catch(_e){}
+        reg = await navigator.serviceWorker.getRegistration() || reg;
+      }
+      if(reg && !reg.active){
+        // 兜底：遍历 ServiceWorkerContainer 的注册表找"有活动 worker"的那个
+        // （getRegistration(scope) 可能返回与当前 client 关联的残留注册）
+        const all = await navigator.serviceWorker.getRegistrations();
+        const withActive = all.find(r => r.active && r.active.state === 'activated');
+        if(withActive) reg = withActive;
+      }
+      const activeBefore = reg && reg.active;
+      // navigator.serviceWorker.controller 才是"真正控制当前 client 的 SW"。
+      // reg.active 为 null 时 controller 可能仍 present（残留 inactive registration
+      // 与真正管用的那个并存）——此时 SW 仍健康，不应走唤醒/放弃分支。
+      const controllerNow = navigator.serviceWorker.controller;
+      const swUsable = !!activeBefore || !!controllerNow;
+      console.log('[main] 发新导航前 SW 状态: active=', !!activeBefore,
+        'controller=', controllerNow ? 'present' : 'null',
+        'state=', (controllerNow || activeBefore) && (controllerNow || activeBefore).state,
+        'url=', displayUrl.slice(0,60));
+      pushLog('info','SW 状态: active=' + (!!activeBefore) + ' controller=' + (controllerNow ? 'present' : 'null'));
+      // 保险握手只在"SW 未激活"时做（见下方唤醒路径末尾的 ensureSwHandshake('唤醒后')）。
+      // 不能在正常路径每次导航都重建 SW_PORT——SW 侧重建时会把上一轮未完成的
+      // pending 全部 502 掉（"main port handshake"），会把正在流式读取的主文档截断。
+      if(!swUsable){
+        // 唤醒 SW：update() 会重新获取脚本并安装/激活 worker
+        console.log('[main] SW 未激活且无 controller → 唤醒（reg.update + 等 controllerchange）');
+        pushLog('warn','SW 未激活，唤醒中');
+        try{
+          await Promise.race([(reg||navigator.serviceWorker.getRegistration()).then(r=>r&&r.update()), new Promise(r => setTimeout(r, 10000))]);
+        }catch(_e3){}
+        // 重新取注册表（本地引用可能过期），若仍无 activated 则等 controllerchange
+        try{ reg = await navigator.serviceWorker.getRegistration() || reg; }catch(_e4){}
+        if(reg && !reg.active && reg.waiting){
+          console.log('[main] 有 waiting worker → 主动激活（skipWaiting 后应生效）');
+          try{ await reg.waiting.postMessage({type:'SW_ACTIVATE_REQ'}); }catch(_e){}
+          try{ await reg.waiting; }catch(_e){}
+        }
+        if(!(reg && reg.active && reg.active.state === 'activated') && !navigator.serviceWorker.controller){
+          console.log('[main] SW 仍无 active/controller → 等 controllerchange（上限 10s）');
+          await new Promise(r=>{
+            const t = setTimeout(r, 10000);
+            navigator.serviceWorker.addEventListener('controllerchange', ()=>{ clearTimeout(t); r(); }, {once:true});
+          });
+          try{ reg = await navigator.serviceWorker.getRegistration() || reg; }catch(_e5){}
+        }
+        const usableAfter = (reg && reg.active && reg.active.state === 'activated') || !!navigator.serviceWorker.controller;
+        console.log('[main] SW 唤醒完成: active=', !!(reg && reg.active), 'controller=', !!navigator.serviceWorker.controller);
+        if(!usableAfter){
+          // 唤醒失败（10s 后仍无 active 且无 controller）：不发导航——发了也只会再落兜底页。
+          console.log('[main] SW 唤醒失败，本次导航放弃（可手动刷新主页面重试）');
+          pushLog('warn','SW 未激活且唤醒失败，本次导航未发出——请刷新一次主页面后重试');
+          els.browserStatus.textContent = 'SW 未激活，请刷新页面';
+          return;
+        }
+        // 重新握手：SW 换代后旧 SW_PORT 通道已失效（主线程的 swPort 指向被卸载的
+        // 旧 worker），必须向新 SW 重新递出 port。否则即便导航被拦截，
+        // proxyViaMain 也会因 mainPort 失效而拿不到 PROXY_RESPONSE → 502/超时。
+        await ensureSwHandshake('唤醒后');
+      }
+    }catch(_e2){
+      console.log('[main] 读 SW 状态失败:', _e2.message);
+    }
+    els.browserView.src = proxyUrl;
+  }, 60);
+}
+// 确保主线程 ↔ SW 握手有效：若 SW_PORT 通道已失效（SW 换代后主线程的旧 port
+// 收不到 PROXY_FETCH），向 SW 索要重新握手——SW_PORT 的 SW 侧 handler 会清掉
+// 上一轮 pending（被 about:blank 取消的请求）、换 mainPort、重发 ch.port2。
+// 幂等：每次发一次 SW_PORT，SW 侧每次都是"清空 + 重建"，不会漏消息。
+// 诊断：记录握手来源（initial / controllerchange / 唤醒后主动 / 首次导航前），
+// 便于核对后续"导航被 SW 拦截却 502/超时"是 mainPort 失效还是别的。
+async function ensureSwHandshake(reason){
+  const reg = await navigator.serviceWorker.getRegistration();
+  const r = reg && (reg.active || reg.waiting);
+  if(!r) return false;
+  console.log('[main] 重新握手(' + (reason||'manual') + '): 向', (r === reg.active ? 'active' : 'waiting'), 'SW 递出 SW_PORT');
+  const ch = new MessageChannel();
+  ch.port1.onmessage = (ev)=>{ const m = ev.data;
+    if(m && m.type === 'SW_NAV_PING') { console.log('[main] SW_NAV_PING:', m.url, '→ mainPort 存活'); return; }
+    if(m && m.type === 'PROXY_FETCH') handleSwProxy(m); };
+  swPort = ch.port1;
+  swPort.onmessage = (ev)=>{ const m = ev.data;
+    if(m && m.type === 'SW_NAV_PING') { console.log('[main] SW_NAV_PING:', m.url, '→ mainPort 存活'); return; }
+    if(m && m.type === 'PROXY_FETCH') handleSwProxy(m); };
+  try{
+    r.postMessage({type:'SW_PORT'}, [ch.port2]);
+    console.log('[main] 重新握手完成（mainPort 已重建，SW_NAV_PING 回显可验证）');
+    swReady = true;
+    return true;
+  }catch(_e){
+    console.log('[main] 重新握手失败:', _e.message);
+    return false;
+  }
+}
+
+// iframe load 后：直接向 iframe document 注入 __swBase 脚本，确保 hook 能正确解析相对路径
+els.browserView.addEventListener('load', function(){
+  const href = String(els.browserView.src);
+  const isBlank = href.indexOf('about:blank') === 0 || href === '';
+  try{
+    const doc = els.browserView.contentDocument || els.browserView.contentWindow?.document;
+    if(isBlank){
+      // 销毁完成：确认 about:blank 加载成功（旧文档的在途请求此时已被浏览器取消）
+      console.log('[main] iframe load: about:blank（销毁成功，旧文档在途请求已取消）');
+      pushLog('info','销毁确认: about:blank 已加载');
+      return;
+    }
+    if(!doc || !_currentProxyTarget){
+      console.log('[main] iframe load: 无 document 或无目标，跳过注入 (src=', href.slice(0,80) + ')');
+      return;
+    }
+    // 兜底页（SW 未接管时服务器返回的"SW 尚未接管"静态 HTML）不注入 hook 基准：
+    // 注入会把 hook 重新激活到兜底页上 → 页面每送达一次就再发一次 IFRAME_NAV →
+    // 与主线程重发导航形成无限循环（GitHub 搜索 252 条刷屏即此路径）。
+    const isFallback = (doc.body && doc.body.textContent || '').includes('SW 尚未接管');
+    if(isFallback){
+      console.log('[main] iframe load: 兜底页（SW 未接管），不注入 __swBase');
+      pushLog('warn','iframe 落到服务器兜底页（SW 未接管该导航）');
+      return;
+    }
+    const s = doc.createElement('script');
+    s.textContent = 'try{window.__swBase=' + JSON.stringify(_currentProxyTarget) + ';}catch(e){}';
+    (doc.head || doc.documentElement).appendChild(s);
+    console.log('[main] injected __swBase into iframe:', _currentProxyTarget.slice(0,80));
+  }catch(e){ console.log('[main] iframe inject failed:', e.message); }
+});
 
 // SW 资源/页面请求：隧道抓取，HTML 在回传前由 handleSwProxy 重写
 function swProxyFetch(swId, targetUrl, resolve, reqMeta){
@@ -236,6 +424,10 @@ function handleProxyResponse(m){
     }catch(e){ pushLog('warn','HTML 处理失败: '+e.message); }
   }
   entry.resolve({ status:m.status||200, headers, body });
+  // C 配套：只有【HTML 主文档】的 200 才认定"该目标已被 SW 成功代理"。
+  // 旧实现对任意 200（含子资源 JS/CSS/字体）都更新基准 → 判据失真。
+  // 漏到服务器时这里不执行（请求不进隧道），_resolvedProxyTarget 保持旧值。
+  if((m.status||200) === 200 && ct.includes('text/html')) _resolvedProxyTarget = entry.url;
 }
 
 // 抽出的 HTML 处理：重写资源 URL + 注入脚本
@@ -294,11 +486,13 @@ function processHtml(url, bodyBytes){
   });
   // hook 脚本注入到 <head> 最前面（在任何页面 <script> 之前执行）
   // 否则页面 JS 的 fetch/XHR 先于 hook 运行 → 暴露真实 IP
+  // 把真实目标 URL 写入 window.__swBase，让 hook 能正确解析相对路径请求
+  const __swBaseScript = '<script>window.__swBase=' + JSON.stringify(baseUrl.href) + '</script>';
   const hookScript = INTERCEPT_SCRIPT(baseUrl.origin);
   if(/<head[^>]*>/i.test(text)){
-    text = text.replace(/<head[^>]*>/i, m=>m+hookScript);
+    text = text.replace(/<head[^>]*>/i, m=>m+__swBaseScript+hookScript);
   } else {
-    text = hookScript + text;
+    text = __swBaseScript+hookScript+text;
   }
   text=text.replace(/target\s*=\s*["_']_blank["_']/gi, 'target="_self"');
   const bytes = new TextEncoder().encode(text);
@@ -307,13 +501,20 @@ function processHtml(url, bodyBytes){
 
 const INTERCEPT_SCRIPT = (origin) => '<script>' + `
 (function(){
+  console.log('[hook] SCRIPT LOADED, hooks installed');
+  const _base = () => {
+    const stored = (() => { try { return localStorage.getItem('__sw_target'); } catch(_) { return null; } })();
+    const r = stored || window.__swBase || location.href;
+    console.log('[hook] _base() →', r.slice(0,80));
+    return r;
+  };
   document.addEventListener('click', function(e){
     const a=e.target.closest('a');
     if(!a||!a.href) return;
     if(a.target==='_blank') a.removeAttribute('target');
     let href=a.href;
     try{
-      const u=new URL(href, location.href);
+      const u=new URL(href, _base());
       if(u.pathname==='/__sw-proxy'){
         href=u.searchParams.get('u');
         e.preventDefault();
@@ -332,32 +533,46 @@ const INTERCEPT_SCRIPT = (origin) => '<script>' + `
     }
   }, true);
   const _open=window.open;
-  window.open=function(u){ if(u){ try{ u=new URL(u, location.href).href; }catch(_e){} parent.postMessage({type:'iframe-navigate', url:u}, '*'); } return null; };
+  window.open=function(u){ if(u){ try{ u=new URL(u, _base()).href; }catch(_e){} parent.postMessage({type:'iframe-navigate', url:u}, '*'); } return null; };
   const origFetch=window.fetch;
+  console.log("[hook] fetch hook installed, original fetch:", typeof origFetch);
   window.fetch=function(input, init){
     try{
       let u=(input && input.url) ? input.url : String(input);
+      console.log("[hook] fetch INPUT:", typeof input, input instanceof Request, u.slice(0,120));
       if(!u || u==='null' || u==='undefined' || u==='about:blank'){
         return origFetch.call(this, input, init);
+      }
+      // DEBUG: log every fetch call in the iframe
+      if(u.startsWith('/')) {
+        console.log('[hook] fetch REL raw:', JSON.stringify(u).slice(0,80), 'type:', typeof input, 'instanceof Request:', input instanceof Request, '__swBase:', window.__swBase, '_base:', _base());
       }
       if(new RegExp('^https?://').test(u)){
         // 已是代理路径（/__sw-proxy?u=...）→ 不再二次包裹（SW 会解开一层）
         try{
-          var nu = new URL(u, location.href);
+          var nu = new URL(u, _base());
           if(nu.pathname.startsWith('/__sw-proxy')) return origFetch.call(this, input, init);
         }catch(_e2){}
-        var rewritten='/__sw-proxy?u='+encodeURIComponent(new URL(u, location.href).href);
+        var rewritten='/__sw-proxy?u='+encodeURIComponent(new URL(u, _base()).href);
         console.log('[hook] fetch REWRITE:', u.slice(0,120), '->', rewritten.slice(0,80));
         input=rewritten;
+      } else if(u.startsWith('/')) {
+        // 相对路径：用 __swBase 解析成绝对 URL 再代理
+        try {
+          var absUrl = new URL(u, _base()).href;
+          var relRewritten = '/__sw-proxy?u=' + encodeURIComponent(absUrl);
+          console.log('[hook] fetch REL→ABS:', u.slice(0,80), '→', absUrl.slice(0,120), '->', relRewritten.slice(0,80));
+          input = relRewritten;
+        } catch(_e2) {}
       }
-    }catch(_e){}
+    }catch(_e){ console.log('[hook] fetch ERROR:', String(_e)); }
     return origFetch.call(this, input, init);
   };
   // include-fragment / 动态元素的 src 兜底重写（新增节点 + 属性变化 + setAttribute hook）
   const fixSrc=(el)=>{
     try{
       const s=el.getAttribute && el.getAttribute('src');
-      if(s && new RegExp('^https?://').test(s)) el.setAttribute('data-orig-src', s), el.setAttribute('src','/__sw-proxy?u='+encodeURIComponent(new URL(s, location.href).href));
+      if(s && new RegExp('^https?://').test(s)) el.setAttribute('data-orig-src', s), el.setAttribute('src','/__sw-proxy?u='+encodeURIComponent(new URL(s, _base()).href));
     }catch(_e){}
   };
   new MutationObserver(muts=>{
@@ -383,7 +598,7 @@ const INTERCEPT_SCRIPT = (origin) => '<script>' + `
     try{
       if(typeof value==='string' && (name==='src') && new RegExp('^https?://').test(value) &&
          (this.tagName==='INCLUDE-FRAGMENT' || this.tagName==='DEFERRED-ASSETS' || this.tagName==='SCRIPT' || this.tagName==='IMG' || this.tagName==='IFRAME')){
-        value='/__sw-proxy?u='+encodeURIComponent(new URL(value, location.href).href);
+        value='/__sw-proxy?u='+encodeURIComponent(new URL(value, _base()).href);
       }
     }catch(_e){}
     return origSetAttr.call(this, name, value);
@@ -392,10 +607,18 @@ const INTERCEPT_SCRIPT = (origin) => '<script>' + `
   XMLHttpRequest.prototype.open=function(method, u){
     try{
       if(typeof u==='string' && new RegExp('^https?://').test(u)){
-        try{ var nx=new URL(u, location.href); if(nx.pathname.startsWith('/__sw-proxy')){ return origOpen.apply(this, arguments); } }catch(_e2){}
-        var rewritten='/__sw-proxy?u='+encodeURIComponent(new URL(u, location.href).href);
+        try{ var nx=new URL(u, _base()); if(nx.pathname.startsWith('/__sw-proxy')){ return origOpen.apply(this, arguments); } }catch(_e2){}
+        var rewritten='/__sw-proxy?u='+encodeURIComponent(new URL(u, _base()).href);
         console.log('[hook] XHR REWRITE:', method, u.slice(0,120), '->', rewritten.slice(0,80));
         arguments[1]=rewritten;
+      } else if(typeof u==='string' && u.startsWith('/')) {
+        // 相对路径：同样用 __swBase 解析
+        try {
+          var absU = new URL(u, _base()).href;
+          var xhrRewritten = '/__sw-proxy?u=' + encodeURIComponent(absU);
+          console.log('[hook] XHR REL→ABS:', method, u.slice(0,80), '→', absU.slice(0,120), '->', xhrRewritten.slice(0,80));
+          arguments[1] = xhrRewritten;
+        } catch(_e2) {}
       } else {
         console.log('[hook] XHR SKIP:', method, String(u).slice(0,80));
       }
@@ -416,7 +639,7 @@ const INTERCEPT_SCRIPT = (origin) => '<script>' + `
       const fd=new FormData(f);
       const params=new URLSearchParams();
       for(const [k,v] of fd.entries()){ if(typeof v==='string') params.append(k,v); }
-      const abs=new URL(action||location.pathname, location.href);
+      const abs=new URL(action||location.pathname, _base());
       abs.search = params.toString() ? '?'+params.toString() : abs.search;
       console.log('[hook] form GET →', abs.href.slice(0,120));
       parent.postMessage({type:'iframe-navigate', url:abs.href}, '*');
@@ -434,7 +657,7 @@ const INTERCEPT_SCRIPT = (origin) => '<script>' + `
           const fd=new FormData(f);
           const params=new URLSearchParams();
           for(const [k,v] of fd.entries()){ if(typeof v==='string') params.append(k,v); }
-          const abs=new URL(action||location.pathname, location.href);
+          const abs=new URL(action||location.pathname, _base());
           abs.search = params.toString() ? '?'+params.toString() : abs.search;
           console.log('[hook] form.submit() GET →', abs.href.slice(0,120));
           parent.postMessage({type:'iframe-navigate', url:abs.href}, '*');
@@ -452,7 +675,7 @@ const INTERCEPT_SCRIPT = (origin) => '<script>' + `
       set: function(v){
         try{
           if(typeof v==='string' && v && !v.startsWith('/__sw-proxy') && !/^(data|blob|javascript):/i.test(v)){
-            var abs=new URL(v, location.href);
+            var abs=new URL(v, _base());
             var rewritten='/__sw-proxy?u='+encodeURIComponent(abs.href);
             console.log('[hook] form.action REWRITE:', v.slice(0,80), '->', rewritten.slice(0,80));
             return actionDesc.set.call(this, rewritten);
@@ -464,7 +687,7 @@ const INTERCEPT_SCRIPT = (origin) => '<script>' + `
         var v = actionDesc.get.call(this);
         try{
           if(typeof v==='string' && v.startsWith('/__sw-proxy')){
-            var u=new URL(v, location.href);
+            var u=new URL(v, _base());
             return u.searchParams.get('u') || v;
           }
         }catch(_e){}
@@ -480,7 +703,7 @@ const INTERCEPT_SCRIPT = (origin) => '<script>' + `
       set: function(v){
         try{
           if(typeof v==='string' && new RegExp('^https?://').test(v)){
-            var rewritten='/__sw-proxy?u='+encodeURIComponent(new URL(v, location.href).href);
+            var rewritten='/__sw-proxy?u='+encodeURIComponent(new URL(v, _base()).href);
             console.log('[hook] script.src REWRITE:', v.slice(0,120), '->', rewritten.slice(0,80));
             return scriptDesc.set.call(this, rewritten);
           }
@@ -499,7 +722,7 @@ const INTERCEPT_SCRIPT = (origin) => '<script>' + `
       set: function(v){
         try{
           if(typeof v==='string' && new RegExp('^https?://').test(v)){
-            var rewritten='/__sw-proxy?u='+encodeURIComponent(new URL(v, location.href).href);
+            var rewritten='/__sw-proxy?u='+encodeURIComponent(new URL(v, _base()).href);
             console.log('[hook] img.src REWRITE:', v.slice(0,120));
             return imgDesc.set.call(this, rewritten);
           }
@@ -511,6 +734,73 @@ const INTERCEPT_SCRIPT = (origin) => '<script>' + `
       enumerable: true,
     });
   }
+  // 接收父线程发来的目标 URL（通过 postMessage），用于替换 location.href 基准
+  // 这样即使原生表单提交/location 导航，也能正确解析相对路径
+  window.addEventListener('message', function(e){
+    if(e.data && e.data.type === 'SW_TARGET' && typeof e.data.url === 'string'){
+      window.__swTarget = e.data.url;
+      console.log('[hook] SW_TARGET set:', e.data.url.slice(0,80));
+    }
+  }, true);
+  // Hook history API：拦截所有历史导航（pushState/replaceState/back/forward/go）
+  const _origPushState = history.pushState;
+  const _origReplaceState = history.replaceState;
+  history.pushState = function(state, title, url) {
+    console.log('[hook] pushState called:', typeof url, url);
+    try {
+      // 翻译条件：url 是 http(s) 完整 URL 且不是已代理路径（/__sw-proxy 前缀）。
+      // 旧条件 url.startsWith('/') 漏掉了"SPA 传完整 URL"的情况（如 github 的
+      // replaceState('https://github.com/search?...')）→ fall through 到原生调用 →
+      // iframe 原地改 URL 不跳转 → 后续销毁/新导航全没机会发生。
+      // 只翻译 http/https：about:blank/data:/null 等非 web scheme 走原生
+      // （销毁后 SPA 初始化常 replaceState('about:blank')，翻译出去会乱跳）。
+      if (typeof url === 'string' && /^(https?:)?\/\//i.test(url) && !url.includes('/__sw-proxy')) {
+        const target = window.__swTarget || location.href;
+        const abs = new URL(url, target).href;
+        console.log('[hook] pushState REL:', url, '→', abs.slice(0,120));
+        parent.postMessage({type:'iframe-navigate', url: abs}, '*');
+        return; // 阻止原生导航
+      }
+    } catch(_e) { console.log('[hook] pushState ERROR:', String(_e)); }
+    return _origPushState.call(this, state, title, url);
+  };
+  history.replaceState = function(state, title, url) {
+    console.log('[hook] replaceState called:', typeof url, url);
+    try {
+      // 同 pushState：只翻译 http(s) 完整 URL 且非已代理路径；其余走原生
+      if (typeof url === 'string' && /^(https?:)?\/\//i.test(url) && !url.includes('/__sw-proxy')) {
+        const target = window.__swTarget || location.href;
+        const abs = new URL(url, target).href;
+        console.log('[hook] replaceState REL:', url, '→', abs.slice(0,120));
+        parent.postMessage({type:'iframe-navigate', url: abs}, '*');
+        return;
+      }
+    } catch(_e) { console.log('[hook] replaceState ERROR:', String(_e)); }
+    return _origReplaceState.call(this, state, title, url);
+  };
+  // Hook popstate：拦截后退/前进按钮
+  window.addEventListener('popstate', function(e) {
+    console.log('[hook] popstate triggered', location.pathname);
+    try {
+      const url = location.pathname + location.search;
+      if (url.startsWith('/') && !url.startsWith('/__sw-proxy')) {
+        const target = window.__swTarget || location.href;
+        const abs = new URL(url, target).href;
+        console.log('[hook] popstate REL:', url, '→', abs.slice(0,120));
+        parent.postMessage({type:'iframe-navigate', url: abs}, '*');
+      }
+    } catch(_e) {}
+  }, true);
+  // beforeunload：不做 preventDefault。旧实现 preventDefault + returnValue 会触发
+  // 浏览器"确认离开"弹窗，且打断在途导航——SPA 换页/整页重载都出问题。
+  // 导航拦截已由 click/form/pushState 等 hook 覆盖，这里仅保留日志。
+  window.addEventListener('beforeunload', function(e) {
+    console.log('[hook] beforeunload triggered', location.href);
+  }, true);
+  // 全局导航拦截：监听所有 frame 导航事件
+  window.addEventListener('hashchange', function() {
+    console.log('[hook] hashchange:', location.hash);
+  }, true);
 })();
 </script>`;
 
@@ -518,9 +808,35 @@ const INTERCEPT_SCRIPT = (origin) => '<script>' + `
 
 window.addEventListener('message', e=>{
   if(!e.data) return;
+  // 调试：记录所有接收到的消息
+  console.log('[main] message received:', e.data.type, e.data.url ? e.data.url.slice(0,80) : '');
+  // 处理来自 iframe 的导航请求（服务器返回的 /__sw-proxy 页面会发送此消息）
+  if(e.data.type === 'IFRAME_NAV' && e.data.url){
+    console.log('[main] IFRAME_NAV 收到:', e.data.url.slice(0,80), '| _resolved=', _resolvedProxyTarget.slice(0,40), '| _current=', _currentProxyTarget.slice(0,40));
+    // E：同 URL 防抖——1 秒内只放行一次，兜住"兜底页反复送达"的残余洪水
+    // （主修复：兜底页 load 不注入 __swBase + 基准收窄为主文档；此为最后保险）
+    const now = Date.now();
+    if(_iframeNavLast === e.data.url && now - _iframeNavLastTs < 1000){
+      console.log('[main] IFRAME_NAV 防抖跳过（1s 内同 URL）');
+      return;
+    }
+    _iframeNavLast = e.data.url; _iframeNavLastTs = now;
+    // A：去重判据为"该目标是否已被 SW 成功代理"（_resolvedProxyTarget，
+    // 仅 HTML 主文档 200 后更新；navigate/proxyFetch 发起时清空）。
+    // 未成功 → 放行重发；已成功 → 跳过，循环终止。
+    if(e.data.url === _resolvedProxyTarget){
+      console.log('[main] IFRAME_NAV skip（目标已成功代理）');
+      return;
+    }
+    console.log('[main] IFRAME_NAV 放行 → navigate');
+    pushLog('info','iframe 内导航 (server): '+e.data.url.slice(0,80));
+    navigate(e.data.url);
+    return;
+  }
   if(e.data.type==='iframe-navigate' && e.data.url){
     let u=e.data.url;
     try{ if(!new RegExp('^https?://').test(u)) u=new URL(u, els.inpUrl.value).href; }catch{}
+    console.log('[main] iframe-navigate 收到 →', u.slice(0,80));
     pushLog('info','iframe 内导航: '+u); navigate(u);
   }
   if(e.data.type==='iframe-download' && e.data.url){
@@ -552,8 +868,8 @@ window.addEventListener('message', e=>{
 
 function navigate(url, pushHistory=true){
   // normalize
-  if(!/^https?:\/\//i.test(url)) url='https://'+url;
-  try{ new URL(url); }catch{ pushLog('error','URL 不合法: '+url); return; }
+  if(!/^https?:\/\//i.test(url) && !url.startsWith('/__sw-proxy')) url='https://'+url;
+  try{ new URL(url, window.location.href); }catch{ pushLog('error','URL 不合法: '+url); return; }
   els.inpUrl.value=url;
   saveUrl();
   if(pushHistory){
@@ -634,14 +950,20 @@ els.btnImportCfg.addEventListener('click', ()=>{
   pushLog('info',`已导入节点 ${cfg.address}:${cfg.port} WS=${cfg.wsPath} SNI=${cfg.sni}`);
 });
 els.btnGo.addEventListener('click', ()=> navigate(els.inpUrl.value));
-els.inpUrl.addEventListener('keydown', e=>{ if(e.key==='Enter') navigate(els.inpUrl.value); });
+els.inpUrl.addEventListener('keydown', e=>{
+  if(e.key==='Enter') navigate(els.inpUrl.value);
+});
 els.btnBack.addEventListener('click', ()=>{
   if(historyIndex>0){ historyIndex--; navigate(historyStack[historyIndex], false); }
 });
 els.btnForward.addEventListener('click', ()=>{
   if(historyIndex<historyStack.length-1){ historyIndex++; navigate(historyStack[historyIndex], false); }
 });
+// 刷新：proxyFetch 内部已先销毁旧网页（about:blank）再发新导航，此处直接委托
 els.btnRefresh.addEventListener('click', ()=>{ const u=historyStack[historyIndex]||els.inpUrl.value; proxyFetch(u); });
+// B：移除 blur 自动刷新。旧实现（地址栏变化即 setTimeout 500ms 后 proxyFetch）是
+// 死锁放大器：每次泄漏重放同一 proxyFetch、_currentProxyTarget 不变 → 永不收敛。
+// 导航一律由用户显式 Go/Enter/iframe 内链接驱动。
 // 全屏切换：工具行常驻 iframe 卡顶部，CSS 负责铺满视口
 let fullscreen = false;
 els.btnFullscreen.addEventListener('click', ()=>{
@@ -704,19 +1026,28 @@ async function setupServiceWorker(){
       pushLog('info','Service Worker 已更新到最新脚本');
     }
     await navigator.serviceWorker.ready;
+    let handoffSource = 'initial';
     const handoff = (r)=>{
+      // 诊断：标记每次握手来自哪种触发（initial / controllerchange）
+      console.log('[main] SW 握手: ' + handoffSource + '（active=' + !!(r && r.active) + '）');
       const ch = new MessageChannel();
-      ch.port1.onmessage = (ev)=>{ const m = ev.data; if(m && m.type === 'PROXY_FETCH') handleSwProxy(m); };
+      ch.port1.onmessage = (ev)=>{ const m = ev.data;
+        if(m && m.type === 'SW_NAV_PING') { console.log('[main] SW_NAV_PING:', m.url, '→ mainPort 存活'); return; }
+        if(m && m.type === 'PROXY_FETCH') handleSwProxy(m); };
       swPort = ch.port1;
-      swPort.onmessage = (ev)=>{ const m = ev.data; if(m && m.type === 'PROXY_FETCH') handleSwProxy(m); };
+      swPort.onmessage = (ev)=>{ const m = ev.data;
+        if(m && m.type === 'SW_NAV_PING') { console.log('[main] SW_NAV_PING:', m.url, '→ mainPort 存活'); return; }
+        if(m && m.type === 'PROXY_FETCH') handleSwProxy(m); };
       try{
         r.active.postMessage({type:'SW_PORT'}, [ch.port2]);
+        console.log('[main] SW_PORT 已递出，swReady=true');
       }catch(e){ console.warn('[main] SW_PORT 握手失败:', String(e)); }
       swReady = true;
     };
     handoff(reg);
     // 兜底：之后任何一次换 worker（例如又改了 sw.js）都重新递 port
-    navigator.serviceWorker.addEventListener('controllerchange', ()=>handoff(reg));
+    const onCtrlChange = ()=>{ handoffSource = 'controllerchange'; console.log('[main] controllerchange 事件 → 重新握手'); handoff(reg); };
+    navigator.serviceWorker.addEventListener('controllerchange', onCtrlChange);
     pushLog('info','Service Worker 已注册（页面内资源将走代理）');
   }catch(e){
     pushLog('warn','Service Worker 注册失败: '+e.message+'（页面内资源仍直连）');
@@ -746,6 +1077,8 @@ loadUrl();
 initWorker();
 setupServiceWorker();
 setStatus('idle');
+// 进入主页面后自动聚焦地址输入框
+els.inpUrl.focus();
 // 已保存节点 → 自动连接；未保存 → 提示手动填写
 if(els.address.value.trim() && els.uuid.value.trim()){
   const autoCfg = normalizeConfig(getFormConfig());

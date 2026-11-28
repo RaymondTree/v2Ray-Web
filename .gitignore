@@ -3,3 +3,6 @@ key.pem
 wasm-src/cert.pem
 wasm-src/key.pem
 *.pem
+cmp-bytes.tmp.mjs
+
+node_modules/
