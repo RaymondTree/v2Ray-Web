@@ -91,7 +91,7 @@ node scripts/serve-https.mjs    # http://127.0.0.1:12346（SW 可注册的安全
 ### 1. 起本地服务
 
 ```bash
-# 仓库不带 node_modules（保持仓库精简），首次运行前装一次依赖：
+# 仓库不带 node_modules，首次运行前装一次依赖：
 npm install        # 会依据 package.json 拉取 selfsigned / acorn 等，生成 node_modules/
 
 # HTTP 模式（推荐）：http://127.0.0.1:12346，Service Worker 可正常注册
@@ -188,31 +188,33 @@ wasm-opt -Oz xray.wasm -o xray.wasm
 ## 项目代码介绍
 
 ```
-┌────────── 浏览器（100% 本地执行）──────────────────────────┐
-│                                                            │
-│  主线程 app.js                                             │
-│   ├─ UI：节点表单 / 日志面板 / 流量统计                    │
-│   ├─ 注册 sw.js，MessageChannel 双向通道握手               │
-│   ├─ processHtml：重写资源 URL + 注入 hook 脚本            │
+┌────────── 浏览器（100% 本地执行）─────────────────────────┐
+│                                                           │
+│  主线程 app.js                                            │
+│   ├─ UI：节点表单 / 日志面板 / 流量统计                   │
+│   ├─ 注册 sw.js，MessageChannel 双向通道握手              │
+│   ├─ processHtml：重写资源 URL + 注入 hook 脚本           │
 │   └─ iframe → /__sw-proxy?u=<目标URL>                     │
-│        │                                                   │
-│        ▼                                                   │
-│  sw.js（Service Worker）                                    │
-│   ├─ 拦截 /__sw-proxy* → 经通道转发主线程                  │
-│   ├─ 遥测黑名单：命中直接回 204，不进隧道                   │
-│   └─ CDN 静态资源 → Cache API 本地缓存                     │
-│        │                                                   │
-│        ▼                                                   │
-│  worker.js（Web Worker）                                    │
-│   └─ 加载 xray.wasm（约 9.5MB，Go 单线程内核）             │
-│        │                                                   │
-│        ▼                                                   │
+│        │                                                  │
+│        ▼                                                  │
+│  sw.js（Service Worker）                                  │
+│   ├─ 拦截 /__sw-proxy* → 经通道转发主线程                 │
+│   ├─ 遥测黑名单：命中直接回 204，不进隧道                 │
+│   └─ CDN 静态资源 → Cache API 本地缓存                    │
+│        │                                                  │
+│        ▼                                                  │
+│  worker.js（Web Worker）                                  │
+│   └─ 加载 xray.wasm（约 9.5MB，Go 单线程内核）            │
+│        │                                                  │
+│        ▼                                                  │
 │  Go 内核：VLESS 握手帧 → WebSocket(wss://) → TLS 隧道     │
-│        │  连接池复用 / 并发 6 槽位 / 故障重试               │
-└────────┼───────────────────────────────────────────────────┘
+│        │  连接池复用 / 并发 6 槽位 / 故障重试             │
+└────────┼──────────────────────────────────────────────────┘
          │ wss://你的 VLESS 节点（浏览器直连，不经过托管平台）
          ▼
       目标网站（github.com / baidu.com / google.com ...）
+
+
 ```
 
 ### 文件说明
